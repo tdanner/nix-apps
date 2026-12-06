@@ -1,0 +1,147 @@
+# Build, test, smoke-test, publish and deploy an app's image. Apps call it:
+#
+#   on: { push: , workflow_dispatch: }
+#   jobs:
+#     image:
+#       uses: tdanner/nix-apps/.github/workflows/app.yml@main
+#       permissions: { contents: read, packages: write, id-token: write }
+#       with:
+#         deploy-url: https://deploy.example.com/hook
+#         deploy-audience: example-deploy
+#
+# The app's flake provides `checks` and `packages.<system>.image` (an image
+# named after the repository), and the repo has scripts/smoke-image.sh.
+#
+# Every push builds, tests and smoke-tests on amd64 and arm64. Pushes to main
+# also publish ghcr.io/<owner>/<repo>:main, have the server's deployhook pull
+# it right away, and scan it.
+#
+# No weekly scheduled rebuild: images are reproducible, so rebuilding unchanged
+# inputs gives the same digest. New nixpkgs and dependency versions arrive as
+# Renovate PRs, and the running images should be re-scanned on the server.
+name: App image
+
+on:
+  workflow_call:
+    inputs:
+      smoke:
+        description: >
+          Script that runs the loaded image and checks it. It gets IMAGE (the
+          loaded name:tag) and CONTAINER (a name that doesn't clash with the
+          production container).
+        type: string
+        default: scripts/smoke-image.sh
+      deploy-url:
+        description: The deployhook receiver to call after publishing (https://github.com/tdanner/deployhook).
+        type: string
+        required: true
+      deploy-audience:
+        description: OIDC audience the receiver expects.
+        type: string
+        required: true
+
+env:
+  NAME: ${{ github.event.repository.name }}
+  REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
+  # Shared by every job in the run, so the platform images and the combined
+  # one line up. Pushes only happen on main, whose name is a valid tag.
+  BUILD_ID: ${{ github.ref_name }}-${{ github.sha }}-${{ github.run_id }}
+
+jobs:
+  # Each platform builds, tests and smoke-tests its image on a native runner
+  # (under QEMU, arm64 took most of 10 minutes), then on main pushes it under a
+  # per-platform tag.
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+
+      # Tests (against exactly what ships), lint, typecheck: whatever the
+      # app's flake puts in `checks`.
+      - run: nix flake check -L
+
+      - name: Load the image
+        run: |
+          "$(nix build --print-out-paths .#image)" | docker load
+          test "$(docker image inspect "$NAME:latest" \
+            --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+
+      # The image has no distro, so the app's script checks that it serves and
+      # reaches the network over TLS (a missing CA bundle would show up here).
+      - name: Smoke-test the image
+        env:
+          IMAGE: ${{ env.NAME }}:latest
+          # Not the bare name: that's the production container's, and the
+          # script run by hand on the server would replace it.
+          CONTAINER: ${{ env.NAME }}-smoke
+        run: bash "${{ inputs.smoke }}"
+
+      - name: Container logs
+        if: failure()
+        run: docker logs "$NAME-smoke" || true
+
+      - name: Push the image
+        if: github.ref == 'refs/heads/main'
+        env:
+          REGISTRY_AUTH: ${{ github.actor }}:${{ github.token }}
+        run: |
+          "$(nix build --print-out-paths .#image)" | nix run nixpkgs#skopeo -- copy \
+            --dest-creds "$REGISTRY_AUTH" docker-archive:/dev/stdin \
+            "docker://$REGISTRY_IMAGE:$BUILD_ID-${{ matrix.arch }}"
+
+  # Combine the platform images under :main and the build ID, then deploy.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write   # OIDC token for deployhook
+    steps:
+      - name: Tag the multi-platform image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools create -t "$REGISTRY_IMAGE:main" -t "$REGISTRY_IMAGE:$BUILD_ID" \
+            "$REGISTRY_IMAGE:$BUILD_ID-amd64" "$REGISTRY_IMAGE:$BUILD_ID-arm64"
+
+      # Have the server's deployhook pull the new :main now, instead of at its
+      # next scheduled check.
+      - uses: tdanner/deployhook@main
+        with:
+          url: ${{ inputs.deploy-url }}
+          audience: ${{ inputs.deploy-audience }}
+
+  # Report fixable HIGH/CRITICAL vulnerabilities in the image just pushed. A
+  # failure marks the run red but doesn't block the deploy. The image has no
+  # distro package database, so this covers the language packages (npm, PyPI);
+  # the runtime, glibc and OpenSSL are kept current by nixpkgs updates. Trivy
+  # runs from its image, pinned by digest, not trivy-action (whose tags were
+  # compromised in March 2026, GHSA-69fq-xp46-6x23).
+  scan:
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - name: Scan image with Trivy
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+          TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        run: >
+          docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD "$TRIVY_IMAGE"
+          image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$REGISTRY_IMAGE:$BUILD_ID"

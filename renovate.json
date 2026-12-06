@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["local>tdanner/nix-apps"],
+  "lockFileMaintenance": {
+    "description": "nixpkgs moves here on Sunday, so the apps' Monday lockFileMaintenance picks it up and they all land on the same revision.",
+    "schedule": ["before 4am on sunday"]
+  },
+  "packageRules": [
+    {
+      "description": "Trivy releases were trojaned in March 2026 (0.69.4-0.69.6): own PR, only once a release is 2 weeks old, never automerge.",
+      "matchPackageNames": ["aquasec/trivy"],
+      "groupName": null,
+      "minimumReleaseAge": "14 days",
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Trivy image pinned in the app workflow's scan job",
+      "managerFilePatterns": ["/^\\.github/workflows/app\\.yml$/"],
+      "matchStrings": [
+        "TRIVY_IMAGE: (?<depName>[^:\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}
